@@ -1,8 +1,19 @@
 import json
 import os
 import time
+import uuid
 
-from config import CHECK_IN_DURATION_SECONDS, PING_COOLDOWN_SECONDS, STATE_FILE
+from config import (
+    CHECK_IN_DURATION_SECONDS,
+    PING_COOLDOWN_SECONDS,
+    PING_UPCOMING_WINDOW_SECONDS,
+    REQUEST_GRACE_SECONDS,
+    STATE_FILE,
+)
+
+
+def _new_id() -> str:
+    return uuid.uuid4().hex[:8]
 
 
 class StateManager:
@@ -11,7 +22,15 @@ class StateManager:
         self._data: dict = self._empty()
 
     def _empty(self) -> dict:
-        return {"panel": None, "ping_channel_id": None, "log_channel_id": None, "checkins": {}, "ping_cooldowns": {}}
+        return {
+            "panel": None,
+            "ping_channel_id": None,
+            "log_channel_id": None,
+            "checkins": {},
+            "requests": {},
+            "ping_cooldowns": {},
+            "persona": None,
+        }
 
     # -------------------------------------------------------------------------
     # Persistence
@@ -31,10 +50,27 @@ class StateManager:
             self._data.setdefault("panel", None)
             self._data.setdefault("ping_channel_id", None)
             self._data.setdefault("log_channel_id", None)
+            self._data.setdefault("requests", {})
             self._data.setdefault("ping_cooldowns", {})
+            self._data.setdefault("persona", None)
+            self._migrate_checkins()
         except Exception as e:
             print(f"[state] Failed to load state ({e}), starting fresh.")
             self._data = self._empty()
+
+    def _migrate_checkins(self) -> None:
+        """Old format was keyed by user id with no user_id/arrive_at fields."""
+        migrated = {}
+        for key, entry in self._data["checkins"].items():
+            if "user_id" not in entry:
+                entry = {
+                    **entry,
+                    "user_id": int(key),
+                    "arrive_at": entry["expires_at"] - CHECK_IN_DURATION_SECONDS,
+                }
+                key = _new_id()
+            migrated[key] = entry
+        self._data["checkins"] = migrated
 
     # actually update the json by creating a temp file and replacing the current json
     def save(self) -> None:
@@ -62,7 +98,7 @@ class StateManager:
         self.save()
 
     # -------------------------------------------------------------------------
-    # Ping channel
+    # Channels
     # -------------------------------------------------------------------------
 
     def get_ping_channel_id(self) -> int | None:
@@ -80,76 +116,169 @@ class StateManager:
         self.save()
 
     # -------------------------------------------------------------------------
-    # Check-in / Check-out
+    # Bot persona
     # -------------------------------------------------------------------------
 
-    def check_in(self, user_id: int, display_name: str, location: str) -> str:
-        """
-        Returns:
-          "already_here"  - user was already at this location (caller should check out)
-          "switched"      - user moved from another location
-          "checked_in"    - fresh check-in
-        """
-        uid = str(user_id)
-        existing = self._data["checkins"].get(uid)
+    def get_persona(self) -> dict | None:
+        return self._data.get("persona")
 
-        if existing:
-            if existing["location"] == location:
-                return "already_here"
-            # Switch location
-            del self._data["checkins"][uid]
-            result = "switched"
-        else:
-            result = "checked_in"
+    def set_persona(self, name: str, next_change_at: float) -> None:
+        self._data["persona"] = {"name": name, "next_change_at": next_change_at}
+        self.save()
 
-        self._data["checkins"][uid] = {
-            "location": location,
+    # -------------------------------------------------------------------------
+    # Check-ins (a user may hold several, one per planned visit)
+    # -------------------------------------------------------------------------
+
+    def add_checkin(self, user_id: int, display_name: str, location: str, arrive_at: float) -> str:
+        """Add a check-in. A plan by the same user at the same hall that overlaps in time is replaced."""
+        for cid, c in list(self._data["checkins"].items()):
+            if (
+                c["user_id"] == user_id
+                and c["location"] == location
+                and abs(c["arrive_at"] - arrive_at) < CHECK_IN_DURATION_SECONDS
+            ):
+                del self._data["checkins"][cid]
+        cid = _new_id()
+        self._data["checkins"][cid] = {
+            "user_id": user_id,
             "display_name": display_name,
-            "expires_at": time.time() + CHECK_IN_DURATION_SECONDS,
+            "location": location,
+            "arrive_at": arrive_at,
+            "expires_at": arrive_at + CHECK_IN_DURATION_SECONDS,
         }
         self.save()
-        return result
+        return cid
 
-    def check_out(self, user_id: int) -> bool:
-        uid = str(user_id)
-        if uid in self._data["checkins"]:
-            del self._data["checkins"][uid]
+    def get_checkin(self, checkin_id: str) -> dict | None:
+        return self._data["checkins"].get(checkin_id)
+
+    def remove_checkin(self, checkin_id: str) -> dict | None:
+        entry = self._data["checkins"].pop(checkin_id, None)
+        if entry:
+            self.save()
+        return entry
+
+    def get_user_checkins(self, user_id: int) -> list[dict]:
+        return sorted(
+            ({"id": cid, **c} for cid, c in self._data["checkins"].items() if c["user_id"] == user_id),
+            key=lambda c: c["arrive_at"],
+        )
+
+    def get_checkins_at(self, location: str) -> list[dict]:
+        """All non-expired check-ins (here now and upcoming) at a hall, soonest first."""
+        now = time.time()
+        return sorted(
+            (
+                {"id": cid, **c}
+                for cid, c in self._data["checkins"].items()
+                if c["location"] == location and c["expires_at"] > now
+            ),
+            key=lambda c: c["arrive_at"],
+        )
+
+    def get_pingable_at(self, location: str) -> list[dict]:
+        """Check-ins that are here now or arriving within the ping window."""
+        cutoff = time.time() + PING_UPCOMING_WINDOW_SECONDS
+        return [c for c in self.get_checkins_at(location) if c["arrive_at"] <= cutoff]
+
+    # -------------------------------------------------------------------------
+    # Swipe requests
+    # -------------------------------------------------------------------------
+
+    def add_request(self, user_id: int, display_name: str, location: str, count: int, time_at: float) -> str:
+        rid = _new_id()
+        self._data["requests"][rid] = {
+            "user_id": user_id,
+            "display_name": display_name,
+            "location": location,
+            "count": count,
+            "time_at": time_at,
+            "created_at": time.time(),
+            "claims": [],
+        }
+        self.save()
+        return rid
+
+    def get_request(self, request_id: str) -> dict | None:
+        r = self._data["requests"].get(request_id)
+        return {"id": request_id, **r} if r else None
+
+    def cancel_request(self, request_id: str) -> dict | None:
+        entry = self._data["requests"].pop(request_id, None)
+        if entry:
+            self.save()
+        return entry
+
+    def get_open_requests(self) -> list[dict]:
+        """All listed requests (claimed or not), soonest first."""
+        return sorted(
+            ({"id": rid, **r} for rid, r in self._data["requests"].items()),
+            key=lambda r: r["time_at"],
+        )
+
+    def get_user_requests(self, user_id: int) -> list[dict]:
+        return [r for r in self.get_open_requests() if r["user_id"] == user_id]
+
+    def get_claimable_requests(self, user_id: int) -> list[dict]:
+        """Requests this user could claim: not their own, not full, not already claimed by them."""
+        return [
+            r for r in self.get_open_requests()
+            if r["user_id"] != user_id
+            and len(r["claims"]) < r["count"]
+            and all(c["user_id"] != user_id for c in r["claims"])
+        ]
+
+    def claim_request(self, request_id: str, user_id: int, display_name: str) -> str:
+        """Returns "ok" | "own" | "full" | "already" | "missing"."""
+        r = self._data["requests"].get(request_id)
+        if r is None:
+            return "missing"
+        if r["user_id"] == user_id:
+            return "own"
+        if any(c["user_id"] == user_id for c in r["claims"]):
+            return "already"
+        if len(r["claims"]) >= r["count"]:
+            return "full"
+        r["claims"].append({"user_id": user_id, "display_name": display_name})
+        self.save()
+        return "ok"
+
+    def unclaim_request(self, request_id: str, user_id: int) -> bool:
+        r = self._data["requests"].get(request_id)
+        if r is None:
+            return False
+        before = len(r["claims"])
+        r["claims"] = [c for c in r["claims"] if c["user_id"] != user_id]
+        if len(r["claims"]) != before:
             self.save()
             return True
         return False
 
-    def is_checked_in(self, user_id: int) -> bool:
-        return str(user_id) in self._data["checkins"]
-
-    def get_location(self, user_id: int) -> str | None:
-        entry = self._data["checkins"].get(str(user_id))
-        return entry["location"] if entry else None
-
-    def get_checkins_at(self, location: str) -> list[dict]:
-        """Returns all non-expired check-ins at the given location."""
-        now = time.time()
-        return [
-            {"user_id": uid, **entry}
-            for uid, entry in self._data["checkins"].items()
-            if entry["location"] == location and entry["expires_at"] > now
-        ]
+    def get_user_claims(self, user_id: int) -> list[dict]:
+        """Requests the user has claimed."""
+        return [r for r in self.get_open_requests() if any(c["user_id"] == user_id for c in r["claims"])]
 
     # -------------------------------------------------------------------------
     # Expiry
     # -------------------------------------------------------------------------
 
-    def prune_expired(self) -> list[int]:
-        """Remove expired check-ins. Returns list of pruned user IDs."""
+    def prune_expired(self) -> bool:
+        """Remove expired check-ins and stale requests. Returns True if anything changed."""
         now = time.time()
-        expired = [
-            uid for uid, entry in self._data["checkins"].items()
-            if entry["expires_at"] <= now
+        expired_checkins = [cid for cid, c in self._data["checkins"].items() if c["expires_at"] <= now]
+        stale_requests = [
+            rid for rid, r in self._data["requests"].items()
+            if r["time_at"] + REQUEST_GRACE_SECONDS <= now
         ]
-        if expired:
-            for uid in expired:
-                del self._data["checkins"][uid]
+        for cid in expired_checkins:
+            del self._data["checkins"][cid]
+        for rid in stale_requests:
+            del self._data["requests"][rid]
+        changed = bool(expired_checkins or stale_requests)
+        if changed:
             self.save()
-        return [int(uid) for uid in expired]
+        return changed
 
     # -------------------------------------------------------------------------
     # Ping cooldown

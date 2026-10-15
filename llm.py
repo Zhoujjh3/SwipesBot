@@ -8,7 +8,7 @@ MODEL = "openai/gpt-oss-120b"
 SYSTEM_PROMPT = (
     "You are SwipesBot, a sarcastic assistant for a college dining hall Discord server. "
     "Keep all responses to 1-2 sentences. Be docile and nice."
-    "You know about three dining halls: Nav, Willage, and DCT. "
+    "You know about four dining halls: Nav, Willage, DCT, and Brittain. "
     "When directly mentioned, be as boring as possible with your responses. Don't be controversial"
     # "When directly mentioned, answer naturally but with a sarcastic edge. "
     # "When monitoring messages (not a direct mention), only respond if the message is "
@@ -23,7 +23,7 @@ SYSTEM_PROMPT = (
 )
 
 
-async def get_llm_response(user_message: str, is_mention: bool) -> str | None:
+async def get_llm_response(user_message: str, is_mention: bool, style: str = "") -> str | None:
     api_key = os.getenv("OPENROUTER_API_KEY")
     if not api_key:
         print("[llm] OPENROUTER_API_KEY not set")
@@ -40,7 +40,7 @@ async def get_llm_response(user_message: str, is_mention: bool) -> str | None:
     payload = {
         "model": MODEL,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": SYSTEM_PROMPT + (f" Personality for today: {style}" if style else "")},
             {"role": "user", "content": prompt},
         ],
         "max_tokens": 500,
