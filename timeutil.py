@@ -52,12 +52,15 @@ def parse_when(day_value: str, time_str: str) -> float:
     time_str = (time_str or "").strip()
 
     if day_value == "now":
-        return now
-
-    try:
-        day = datetime.fromisoformat(day_value).date()
-    except ValueError:
-        raise ValueError("Pick a day from the dropdown.")
+        if not time_str:
+            return now
+        # A time was typed while the day was left on the default "Now": treat it as today.
+        day = datetime.now(TZ).date()
+    else:
+        try:
+            day = datetime.fromisoformat(day_value).date()
+        except ValueError:
+            raise ValueError("Pick a day from the dropdown.")
 
     if not time_str:
         if day == datetime.now(TZ).date():

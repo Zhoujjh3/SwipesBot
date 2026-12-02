@@ -9,4 +9,4 @@ REQUEST_GRACE_SECONDS = 3600  # requests stay listed this long after their time
 SCHEDULE_DAYS_AHEAD = 7
 PANEL_REFRESH_EVERY_N_TICKS = 5  # keep relative times / upcoming->here-now fresh
 ROTATE_PERSONALITIES = False  # True = cycle personalities every 1-4 days
-FIXED_PERSONALITY = "gen z"  # used while rotation is off
+FIXED_PERSONALITY = "default"  # used while rotation is off

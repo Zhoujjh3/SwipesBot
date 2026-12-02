@@ -156,7 +156,7 @@ def _day_select() -> discord.ui.Select:
 
 def _time_input() -> discord.ui.TextInput:
     return discord.ui.TextInput(
-        placeholder="e.g. 6:30pm — leave blank for now",
+        placeholder="e.g. 6:30pm — leave blank for now (day defaults to today)",
         required=False,
         max_length=20,
     )
