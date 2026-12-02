@@ -6,9 +6,11 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
-from config import EXPIRY_CHECK_INTERVAL_SECONDS, STATE_FILE
+from config import EXPIRY_CHECK_INTERVAL_SECONDS, PANEL_REFRESH_EVERY_N_TICKS, STATE_FILE
 from state import StateManager
 from llm import get_llm_response
+from config import ROTATE_PERSONALITIES
+from personalities import PERSONALITIES, current_persona, set_persona
 from views import SwipeView, build_panel_embed, refresh_panel
 
 load_dotenv()
@@ -32,6 +34,7 @@ class SwipeBot(commands.Bot):
         intents.message_content = True
         super().__init__(command_prefix="!", intents=intents)
         self.state = StateManager(STATE_FILE)
+        self._expiry_ticks = 0
 
     async def setup_hook(self):
         self.state.load()
@@ -44,6 +47,8 @@ class SwipeBot(commands.Bot):
 
     async def on_ready(self):
         print(f"[bot] Logged in as {self.user} (ID: {self.user.id})")
+        # Re-render so an existing panel picks up the current layout/buttons
+        await refresh_panel(self)
 
     async def on_message(self, message: discord.Message):
         if message.author.bot:
@@ -61,7 +66,8 @@ class SwipeBot(commands.Bot):
 
         # LLM response — always reply to @mentions, conditionally reply to others
         is_mention = self.user in message.mentions
-        response = await get_llm_response(message.content, is_mention=is_mention)
+        _, style = current_persona(self.state)
+        response = await get_llm_response(message.content, is_mention=is_mention, style=style)
         if response and response.strip().upper() != "IGNORE":
             await message.channel.send(response)
 
@@ -69,9 +75,12 @@ class SwipeBot(commands.Bot):
 
     @tasks.loop(seconds=EXPIRY_CHECK_INTERVAL_SECONDS)
     async def expiry_task(self):
-        pruned = self.state.prune_expired()
-        if pruned:
-            print(f"[expiry] Pruned {len(pruned)} expired check-in(s): {pruned}")
+        changed = self.state.prune_expired()
+        self._expiry_ticks += 1
+        # Also refresh periodically so upcoming plans move to "Here now"
+        if changed or self._expiry_ticks % PANEL_REFRESH_EVERY_N_TICKS == 0:
+            if changed:
+                print("[expiry] Pruned expired check-ins/requests.")
             await refresh_panel(self)
 
     @expiry_task.before_loop
@@ -107,6 +116,21 @@ async def setlogchannel(interaction: discord.Interaction, channel: discord.TextC
     await interaction.response.send_message(
         f"Activity will now be logged in {channel.mention}.", ephemeral=True
     )
+
+
+@bot.tree.command(name="setpersona", description="Force the bot's personality and restart its 1-4 day timer (admin only)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.choices(
+    persona=[app_commands.Choice(name=n, value=n) for n in list(PERSONALITIES)[:25]]
+)
+async def setpersona(interaction: discord.Interaction, persona: app_commands.Choice[str]):
+    if not ROTATE_PERSONALITIES:
+        await interaction.response.send_message(
+            "Personality is fixed in config.py (ROTATE_PERSONALITIES = False).", ephemeral=True
+        )
+        return
+    set_persona(bot.state, persona.value)
+    await interaction.response.send_message(f"Personality set to **{persona.value}**.", ephemeral=True)
 
 
 if __name__ == "__main__":
