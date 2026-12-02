@@ -1,31 +1,42 @@
 import os
-import random
+import re
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
-from config import EXPIRY_CHECK_INTERVAL_SECONDS, PANEL_REFRESH_EVERY_N_TICKS, STATE_FILE
-from state import StateManager
-from llm import get_llm_response
-from config import ROTATE_PERSONALITIES
+from config import (
+    EXPIRY_CHECK_INTERVAL_SECONDS,
+    PANEL_REFRESH_EVERY_N_TICKS,
+    ROTATE_PERSONALITIES,
+    STATE_FILE,
+)
+from llm import get_leaderboard_answer, get_llm_response
 from personalities import PERSONALITIES, current_persona, set_persona
-from views import SwipeView, build_panel_embed, refresh_panel
+from state import StateManager
+from views import SwipeView, build_leaderboard_embed, build_panel_embed, refresh_panel
 
 load_dotenv()
 
-SARCASTIC_USERS = {677303470088257557, 756977692892463145}
-SARCASTIC_RESPONSES = [
-    "very funny",
-    "yeah pack it up buddy",
-    "nobody asked",
-    "sure bro",
-    "noted",
-    "and then what",
-    "ok?",
-    "whatever you say bro",
-]
+_LEADERBOARD_RE = re.compile(
+    r"leader\s?-?board|who (leads|is leading|has the most|'?s got the most|is the most)|"
+    r"\b(most|top)\b.{0,25}\b(swipes?|requests?|claims?|claimers?|requesters?|check-?ins?)\b|"
+    r"\b(swipes?|requests?|claims?|check-?ins?)\b.{0,25}\b(record|ranking|rankings|standings)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_leaderboard_question(text: str) -> bool:
+    return bool(_LEADERBOARD_RE.search(text))
+
+
+def _fallback_leaderboard_answer(state: StateManager) -> str:
+    top = state.get_leaderboard("requested", 1)
+    if not top:
+        return f"nobody is on the {state.get_season()} leaderboard yet."
+    name, score = top[0]
+    return f"{name} leads {state.get_season()} swipe requests at {score}."
 
 
 class SwipeBot(commands.Bot):
@@ -58,16 +69,29 @@ class SwipeBot(commands.Bot):
             await self.process_commands(message)
             return
 
-        # Hardcoded sarcastic responses for specific users
-        # if message.author.id in SARCASTIC_USERS:
-        #     await message.channel.send(random.choice(SARCASTIC_RESPONSES))
-        #     await self.process_commands(message)
-        #     return
-
         # LLM response — always reply to @mentions, conditionally reply to others
         is_mention = self.user in message.mentions
         _, style = current_persona(self.state)
-        response = await get_llm_response(message.content, is_mention=is_mention, style=style)
+        author = message.author.display_name
+        standings = self.state.standings_context(message.author.id)
+
+        if _is_leaderboard_question(message.content):
+            response = await get_leaderboard_answer(
+                message.content, standings, style=style, author_name=author
+            )
+            if not response or response.strip().upper() == "IGNORE":
+                response = _fallback_leaderboard_answer(self.state)
+            await message.channel.send(response, allowed_mentions=discord.AllowedMentions.none())
+            await self.process_commands(message)
+            return
+
+        response = await get_llm_response(
+            message.content,
+            is_mention=is_mention,
+            style=style,
+            author_name=author,
+            leaderboard_context=standings,
+        )
         if response and response.strip().upper() != "IGNORE":
             await message.channel.send(response)
 
@@ -98,6 +122,11 @@ async def setup(interaction: discord.Interaction):
     panel_msg = await interaction.channel.send(embed=build_panel_embed(bot.state), view=SwipeView())
     bot.state.set_panel(interaction.channel_id, panel_msg.id)
     await interaction.followup.send("Panel posted!", ephemeral=True)
+
+
+@bot.tree.command(name="leaderboard", description="Show the swipes leaderboard")
+async def leaderboard(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=build_leaderboard_embed(bot.state))
 
 
 @bot.tree.command(name="setpingchannel", description="Set the channel where ping messages are sent (admin only)")

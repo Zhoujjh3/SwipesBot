@@ -3,7 +3,7 @@ import time
 import discord
 
 from config import LOCATIONS
-from state import StateManager
+from state import LEADERBOARD_CATEGORIES, StateManager
 from timeutil import day_options, format_local, parse_when
 
 MAX_FIELD = 1024
@@ -92,6 +92,29 @@ def build_panel_embed(state: StateManager) -> discord.Embed:
 
     embed.set_footer(text="Last updated")
     embed.timestamp = discord.utils.utcnow()
+    return embed
+
+
+_MEDALS = ["🥇", "🥈", "🥉"]
+_CATEGORY_ICONS = {"requested": "🍽️", "claimed": "🤝", "checkins": "📍"}
+
+
+def build_leaderboard_embed(state: StateManager) -> discord.Embed:
+    embed = discord.Embed(
+        title=f"🏆 Swipes Leaderboard · {state.get_season()}",
+        color=discord.Color.gold(),
+    )
+    for label, field in LEADERBOARD_CATEGORIES:
+        rows = state.get_leaderboard(field, 10)
+        if rows:
+            lines = [
+                f"{_MEDALS[i] if i < 3 else f'**{i + 1}.**'} {name} — {score}"
+                for i, (name, score) in enumerate(rows)
+            ]
+            value = _fit(lines)
+        else:
+            value = "_No entries yet_"
+        embed.add_field(name=f"{_CATEGORY_ICONS[field]} {label}", value=value, inline=False)
     return embed
 
 
